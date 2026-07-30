@@ -225,11 +225,26 @@ jobs:
             echo "::error::credential vending failed (HTTP $code): $(cat /tmp/vend.json 2>/dev/null)"
             exit 1
           fi
-          registry=$(jq -r '.registry' /tmp/vend.json)
+          # `// empty` (not a bare path) so a MISSING field yields "" rather than the
+          # string "null". That distinction matters twice over: masking the literal
+          # "null" would redact the word from every later log line, and exporting
+          # AWS_ACCESS_KEY_ID=null surfaces as an opaque
+          # `UnrecognizedClientException` three steps later instead of a shape error
+          # here.
+          registry=$(jq -r '.registry // empty' /tmp/vend.json)
+          ak=$(jq -r '.credentials.access_key_id // empty' /tmp/vend.json)
+          sk=$(jq -r '.credentials.secret_access_key // empty' /tmp/vend.json)
+          st=$(jq -r '.credentials.session_token // empty' /tmp/vend.json)
+          if [ -z "$registry" ] || [ -z "$ak" ] || [ -z "$sk" ] || [ -z "$st" ]; then
+            # Report the response SHAPE (key names only — never values) so a schema
+            # change is diagnosable from one failed run.
+            echo "::error::registry-credentials returned HTTP $code but not the expected shape."
+            echo "::error::top-level keys: [$(jq -r 'try (keys|join(", ")) catch "not an object"' /tmp/vend.json)]"
+            echo "::error::credentials keys: [$(jq -r 'try ((.credentials // {})|keys|join(", ")) catch "n/a"' /tmp/vend.json)]"
+            echo "::error::present: registry=$([ -n "$registry" ] && echo yes || echo NO) access_key_id=$([ -n "$ak" ] && echo yes || echo NO) secret_access_key=$([ -n "$sk" ] && echo yes || echo NO) session_token=$([ -n "$st" ] && echo yes || echo NO)"
+            exit 1
+          fi
           echo "registry=$registry" >> "$GITHUB_OUTPUT"
-          ak=$(jq -r '.credentials.access_key_id' /tmp/vend.json)
-          sk=$(jq -r '.credentials.secret_access_key' /tmp/vend.json)
-          st=$(jq -r '.credentials.session_token' /tmp/vend.json)
           echo "::add-mask::$ak"; echo "::add-mask::$sk"; echo "::add-mask::$st"
           {
             echo "AWS_ACCESS_KEY_ID=$ak"
@@ -239,8 +254,9 @@ jobs:
           # The console does not auto-create ECR repos. Warn (don't fail) if this
           # module's repo isn't among the vended ones — the push would 404 with a
           # far less obvious message.
-          if ! jq -e --arg r "${PROJECT}-${MODULE}" '.repositories | index($r)' /tmp/vend.json >/dev/null; then
-            echo "::warning::ECR repository ${PROJECT}-${MODULE} not found — create it in the console (ECR card). Present: $(jq -c '.repositories' /tmp/vend.json)"
+          repos=$(jq -r 'try ((.repositories // [])|join(", ")) catch ""' /tmp/vend.json)
+          if ! jq -e --arg r "${PROJECT}-${MODULE}" '(.repositories // []) | index($r)' /tmp/vend.json >/dev/null; then
+            echo "::warning::ECR repository ${PROJECT}-${MODULE} not in the vended list — create it in the console (ECR card). Vended: [${repos}]"
           fi
 
       - name: Login to ECR (vended credentials)
