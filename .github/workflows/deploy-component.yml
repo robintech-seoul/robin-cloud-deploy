@@ -231,16 +231,21 @@ jobs:
           # AWS_ACCESS_KEY_ID=null surfaces as an opaque
           # `UnrecognizedClientException` three steps later instead of a shape error
           # here.
-          registry=$(jq -r '.registry // empty' /tmp/vend.json)
-          ak=$(jq -r '.credentials.access_key_id // empty' /tmp/vend.json)
-          sk=$(jq -r '.credentials.secret_access_key // empty' /tmp/vend.json)
-          st=$(jq -r '.credentials.session_token // empty' /tmp/vend.json)
+          # The console wraps responses in a `{status, data}` envelope. `(.data // .)`
+          # reads through it and still works if a deployment returns the payload
+          # unwrapped, so this survives either shape.
+          ROOT='(.data // .)'
+          registry=$(jq -r "$ROOT.registry // empty" /tmp/vend.json)
+          ak=$(jq -r "$ROOT.credentials.access_key_id // empty" /tmp/vend.json)
+          sk=$(jq -r "$ROOT.credentials.secret_access_key // empty" /tmp/vend.json)
+          st=$(jq -r "$ROOT.credentials.session_token // empty" /tmp/vend.json)
           if [ -z "$registry" ] || [ -z "$ak" ] || [ -z "$sk" ] || [ -z "$st" ]; then
             # Report the response SHAPE (key names only — never values) so a schema
             # change is diagnosable from one failed run.
             echo "::error::registry-credentials returned HTTP $code but not the expected shape."
             echo "::error::top-level keys: [$(jq -r 'try (keys|join(", ")) catch "not an object"' /tmp/vend.json)]"
-            echo "::error::credentials keys: [$(jq -r 'try ((.credentials // {})|keys|join(", ")) catch "n/a"' /tmp/vend.json)]"
+            echo "::error::payload keys: [$(jq -r "try ($ROOT|keys|join(\", \")) catch \"n/a\"" /tmp/vend.json)]"
+            echo "::error::credentials keys: [$(jq -r "try (($ROOT.credentials // {})|keys|join(\", \")) catch \"n/a\"" /tmp/vend.json)]"
             echo "::error::present: registry=$([ -n "$registry" ] && echo yes || echo NO) access_key_id=$([ -n "$ak" ] && echo yes || echo NO) secret_access_key=$([ -n "$sk" ] && echo yes || echo NO) session_token=$([ -n "$st" ] && echo yes || echo NO)"
             exit 1
           fi
@@ -254,8 +259,8 @@ jobs:
           # The console does not auto-create ECR repos. Warn (don't fail) if this
           # module's repo isn't among the vended ones — the push would 404 with a
           # far less obvious message.
-          repos=$(jq -r 'try ((.repositories // [])|join(", ")) catch ""' /tmp/vend.json)
-          if ! jq -e --arg r "${PROJECT}-${MODULE}" '(.repositories // []) | index($r)' /tmp/vend.json >/dev/null; then
+          repos=$(jq -r "try (($ROOT.repositories // [])|join(\", \")) catch \"\"" /tmp/vend.json)
+          if ! jq -e --arg r "${PROJECT}-${MODULE}" "($ROOT.repositories // []) | index(\$r)" /tmp/vend.json >/dev/null; then
             echo "::warning::ECR repository ${PROJECT}-${MODULE} not in the vended list — create it in the console (ECR card). Vended: [${repos}]"
           fi
 
