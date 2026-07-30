@@ -68,6 +68,27 @@ jobs:
         VITE_API_BASE_URL=${{ secrets.VITE_API_BASE_URL }}
 ```
 
+### 강제 재빌드는 `only` 로 좁혀라 — 특히 인증을 들고 있는 컴포넌트
+
+이미 머지된 코드를 배포해야 하는데 마지막 커밋이 어떤 컴포넌트의 `watch` 에도 안 걸릴
+때(예: CI 설정만 고친 커밋), 전체 빌드를 강제하고 싶어진다. 수동 실행(`workflow_dispatch`)
+은 **전 컴포넌트**를 빌드한다.
+
+그게 위험한 경우가 있다. **이미지 빌드 *후* 컨테이너 안에서 대화형으로 확립한 자격**
+(in-pod OAuth 로그인 등)을 들고 있는 컴포넌트는 재빌드마다 그 자격을 잃는다. 무관한
+수정을 배포하려다 그 컴포넌트까지 딸려 롤되면 복구는 수동 작업이 된다.
+
+실제로 raxis 에서 그렇게 됐다 — epic 기능은 server/app/core 만 건드렸는데, CI 수정
+커밋을 배포하려고 수동 실행했더니 worker 까지 재빌드돼 in-pod claude 인증이 끊겼다
+(`auth_ok=False` → 모든 자율 턴 실패). 그래서 `only` 가 있다:
+
+```bash
+gh workflow run "Deploy to Robin-Cloud" -f only=app,server
+```
+
+`only` 는 **좁히기만** 한다(변경 감지/`all` 결과와 교집합). 선택되지 않은 이름을 적으면
+경고만 남기고 무시한다.
+
 ### 컴포넌트 설정은 호출자의 `robin-deploy.yaml`에서 읽는다
 
 ```yaml

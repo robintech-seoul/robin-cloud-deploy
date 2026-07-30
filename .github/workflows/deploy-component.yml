@@ -38,6 +38,20 @@ on:
         required: false
         type: boolean
         default: false
+      only:
+        description: >-
+          Comma-separated module names to restrict this run to (e.g. "app,server").
+          Applied AFTER change detection / `all`, so it can only ever narrow.
+
+          Exists for the forced-rebuild case that must leave one component alone.
+          A container holding credentials established interactively AFTER its image
+          was built (an in-pod OAuth login, say) loses them on every rebuild, so
+          redeploying it as collateral damage of an unrelated fix is expensive.
+          Without this input the only lever for "ship code that is already merged"
+          was `all`, which rebuilds everything.
+        required: false
+        type: string
+        default: ""
       console_url:
         description: "Robin-Cloud console base URL (non-sensitive)."
         required: false
@@ -163,12 +177,22 @@ jobs:
           BUILD_ALL: ${{ inputs.all || github.event_name == 'workflow_dispatch' }}
           ALL_MODULES: ${{ steps.cfg.outputs.modules }}
           CHANGED: ${{ steps.filter.outputs.changes }}
+          ONLY: ${{ inputs.only }}
         run: |
           set -euo pipefail
           if [ "$BUILD_ALL" = "true" ]; then
             selected="$ALL_MODULES"
           else
             selected="$CHANGED"
+          fi
+          if [ -n "$ONLY" ]; then
+            # Intersect: `only` narrows, never adds a module that isn't configured
+            # or wasn't selected.
+            wanted=$(jq -cn --arg o "$ONLY" '$o | split(",") | map(gsub("^\\s+|\\s+$";"")) | map(select(length > 0))')
+            kept=$(jq -cn --argjson sel "$selected" --argjson want "$wanted" '[ $sel[] | select(. as $m | $want | index($m)) ]')
+            ignored=$(jq -rn --argjson sel "$selected" --argjson want "$wanted" '[ $want[] | select(. as $m | ($sel | index($m)) == null) ] | join(", ")')
+            [ -n "$ignored" ] && echo "::warning::'only' named [${ignored}] which were not in the selected set ${selected} — ignored."
+            selected="$kept"
           fi
           echo "selected=$selected" >> "$GITHUB_OUTPUT"
           echo "::notice::components to deploy: $selected"
