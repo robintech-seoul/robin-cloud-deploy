@@ -1,0 +1,333 @@
+# Robin-Cloud deploy — reusable workflow (keyless CI).
+#
+# ⚠️ THIS REPOSITORY IS A RUNTIME DEPENDENCY of every onboarded project's CI.
+#    Deleting it stops all deploys. If it is ever superseded, ARCHIVE it — an
+#    archived repo is read-only but still resolves for `uses:`. See README.md.
+#
+# One call per project deploys every component that changed:
+#
+#   jobs:
+#     deploy:
+#       uses: robintech-seoul/robin-cloud-deploy/.github/workflows/deploy-component.yml@v1
+#
+# Component config is NOT duplicated into the caller — this workflow reads the
+# caller's own `robin-deploy.yaml` at runtime. That is deliberate: the previous
+# generation passed component config (and credentials) as `with:`/`secrets:`
+# inputs, so when the action's input list changed the callers silently went
+# stale. Reading the config from the repo being deployed removes that failure
+# mode by construction.
+#
+# Credentials: none. The runner's GitHub OIDC token is exchanged at the console
+# for short-lived, project-scoped ECR push credentials; the same identity
+# authorizes the deploy. `permissions: id-token: write` is all a caller needs.
+
+name: Robin-Cloud deploy (component)
+
+on:
+  workflow_call:
+    inputs:
+      config:
+        description: "Path to the deploy config in the CALLER's repo."
+        required: false
+        type: string
+        default: robin-deploy.yaml
+      all:
+        description: >-
+          Build every component regardless of what changed. Automatically true
+          for a manually dispatched caller (the first build has no diff to read).
+        required: false
+        type: boolean
+        default: false
+      console_url:
+        description: "Robin-Cloud console base URL (non-sensitive)."
+        required: false
+        type: string
+        default: https://console.robintech.cloud
+      region:
+        description: "AWS region of the project's ECR (non-sensitive)."
+        required: false
+        type: string
+        default: ap-northeast-2
+      buildpacks_builder:
+        description: "CNB builder used when a component has no Dockerfile."
+        required: false
+        type: string
+        default: paketobuildpacks/builder-jammy-full
+      runs_on:
+        description: "Runner label."
+        required: false
+        type: string
+        default: ubuntu-latest
+    secrets:
+      build_args:
+        description: >-
+          Newline-separated KEY=VALUE Docker build args, e.g. frontend
+          VITE_* values. Declared as a SECRET because build args routinely carry
+          them; each Dockerfile consumes only the ARGs it declares, so extras are
+          harmlessly ignored. Applied to every component.
+        required: false
+    outputs:
+      deployed:
+        description: "JSON array of the modules that were built and deployed."
+        value: ${{ jobs.plan.outputs.selected }}
+
+jobs:
+  # ---------------------------------------------------------------------------
+  # 1. Read the caller's robin-deploy.yaml and decide what to build.
+  # ---------------------------------------------------------------------------
+  plan:
+    runs-on: ${{ inputs.runs_on }}
+    outputs:
+      project: ${{ steps.cfg.outputs.project }}
+      components: ${{ steps.cfg.outputs.components }}
+      selected: ${{ steps.select.outputs.selected }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          # paths-filter needs the base commit to diff against on a push.
+          fetch-depth: 0
+
+      - name: Parse deploy config
+        id: cfg
+        env:
+          CONFIG: ${{ inputs.config }}
+        run: |
+          set -euo pipefail
+          if [ ! -f "$CONFIG" ]; then
+            echo "::error::deploy config '$CONFIG' not found in this repository. " \
+                 "Create it (project + components) or pass a different 'config' input."
+            exit 1
+          fi
+          python3 -c "import yaml" 2>/dev/null || pip install --quiet pyyaml
+          python3 - "$CONFIG" <<'PY' >> "$GITHUB_OUTPUT"
+          import json, os, sys, yaml
+
+          cfg = yaml.safe_load(open(sys.argv[1])) or {}
+          project = (cfg.get("project") or "").strip()
+          if not project:
+              sys.exit("::error::deploy config has no 'project'")
+
+          components = {}
+          filters = []
+          for entry in cfg.get("components") or []:
+              module = (entry.get("module") or "").strip()
+              if not module:
+                  sys.exit("::error::a component entry has no 'module'")
+              context = (entry.get("context") or ".").strip()
+              components[module] = {
+                  "context": context,
+                  # Empty → the action defaults to '<context>/Dockerfile'.
+                  "dockerfile": (entry.get("dockerfile") or "").strip(),
+              }
+              # Change detection globs: explicit 'watch' wins, else the component's
+              # own directory. A whole-repo context with no 'watch' would match
+              # everything, which is the honest default — it really does rebuild
+              # on any change.
+              watch = entry.get("watch") or []
+              if not watch:
+                  rel = context.lstrip("./")
+                  watch = [f"{rel}/**"] if rel else ["**"]
+              filters.append((module, watch))
+
+          if not components:
+              sys.exit("::error::deploy config lists no components")
+
+          print(f"project={project}")
+          print(f"components={json.dumps(components, separators=(',', ':'))}")
+          print(f"modules={json.dumps(sorted(components), separators=(',', ':'))}")
+          # paths-filter takes its filter set as inline YAML.
+          print("filters<<__EOF__")
+          for module, globs in filters:
+              print(f"{module}:")
+              for g in globs:
+                  print(f"  - '{g}'")
+          print("__EOF__")
+          PY
+
+      - name: Detect changed components
+        id: filter
+        uses: dorny/paths-filter@v3
+        with:
+          filters: ${{ steps.cfg.outputs.filters }}
+          # `base` is deliberately NOT set: the action's own default already
+          # handles a push's before-commit and the initial-push edge case (where
+          # there is no before-commit to diff against). Passing it by hand
+          # reintroduces that edge case.
+
+      - name: Select components to build
+        id: select
+        env:
+          # `all` covers the first build (nothing to diff) and manual re-runs of
+          # the whole project. A manually dispatched CALLER implies it too — the
+          # dispatch event carries no diff, so filtering would select nothing.
+          BUILD_ALL: ${{ inputs.all || github.event_name == 'workflow_dispatch' }}
+          ALL_MODULES: ${{ steps.cfg.outputs.modules }}
+          CHANGED: ${{ steps.filter.outputs.changes }}
+        run: |
+          set -euo pipefail
+          if [ "$BUILD_ALL" = "true" ]; then
+            selected="$ALL_MODULES"
+          else
+            selected="$CHANGED"
+          fi
+          echo "selected=$selected" >> "$GITHUB_OUTPUT"
+          echo "::notice::components to deploy: $selected"
+
+  # ---------------------------------------------------------------------------
+  # 2. Build + push + deploy each selected component.
+  # ---------------------------------------------------------------------------
+  deploy:
+    needs: plan
+    # An empty matrix vector is a hard error, so skip the job entirely when a
+    # push touched nothing deployable (docs-only commits take this path).
+    if: needs.plan.outputs.selected != '[]' && needs.plan.outputs.selected != ''
+    runs-on: ${{ inputs.runs_on }}
+    permissions:
+      id-token: write # OIDC → console credential vending. The only permission needed.
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        module: ${{ fromJSON(needs.plan.outputs.selected) }}
+    env:
+      PROJECT: ${{ needs.plan.outputs.project }}
+      MODULE: ${{ matrix.module }}
+      TAG: ${{ github.sha }}
+      CONTEXT: ${{ fromJSON(needs.plan.outputs.components)[matrix.module].context }}
+      DOCKERFILE_IN: ${{ fromJSON(needs.plan.outputs.components)[matrix.module].dockerfile }}
+    steps:
+      - uses: actions/checkout@v4
+
+      # 1. Exchange the runner's GitHub OIDC token for short-lived, project-scoped
+      #    ECR push credentials. No AWS account id, no IAM role name, no deploy
+      #    token — the console vends creds scoped to this project's own repos.
+      - name: Vend ECR credentials (GitHub OIDC)
+        id: vend
+        env:
+          VEND_API: ${{ inputs.console_url }}/api/v1/projects/${{ needs.plan.outputs.project }}/registry-credentials
+        run: |
+          set -euo pipefail
+          jwt=$(curl -sS -H "Authorization: bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" \
+            "${ACTIONS_ID_TOKEN_REQUEST_URL}&audience=robin-cloud" | jq -r '.value')
+          if [ -z "$jwt" ] || [ "$jwt" = "null" ]; then
+            echo "::error::could not obtain a GitHub OIDC token — is 'permissions: id-token: write' set on the CALLING job?"
+            exit 1
+          fi
+          # Retry once on a transient 503 (serve warming up).
+          code=000
+          for attempt in 1 2; do
+            code=$(curl -sS -o /tmp/vend.json -w '%{http_code}' -X POST "$VEND_API" \
+              -H "X-GitHub-OIDC: $jwt" || echo 000)
+            [ "$code" != "503" ] && break
+            echo "::notice::registry-credentials 503 — retrying in 5s"; sleep 5
+          done
+          if [ "$code" -ge 300 ] 2>/dev/null; then
+            echo "::error::credential vending failed (HTTP $code): $(cat /tmp/vend.json 2>/dev/null)"
+            exit 1
+          fi
+          registry=$(jq -r '.registry' /tmp/vend.json)
+          echo "registry=$registry" >> "$GITHUB_OUTPUT"
+          ak=$(jq -r '.credentials.access_key_id' /tmp/vend.json)
+          sk=$(jq -r '.credentials.secret_access_key' /tmp/vend.json)
+          st=$(jq -r '.credentials.session_token' /tmp/vend.json)
+          echo "::add-mask::$ak"; echo "::add-mask::$sk"; echo "::add-mask::$st"
+          {
+            echo "AWS_ACCESS_KEY_ID=$ak"
+            echo "AWS_SECRET_ACCESS_KEY=$sk"
+            echo "AWS_SESSION_TOKEN=$st"
+          } >> "$GITHUB_ENV"
+          # The console does not auto-create ECR repos. Warn (don't fail) if this
+          # module's repo isn't among the vended ones — the push would 404 with a
+          # far less obvious message.
+          if ! jq -e --arg r "${PROJECT}-${MODULE}" '.repositories | index($r)' /tmp/vend.json >/dev/null; then
+            echo "::warning::ECR repository ${PROJECT}-${MODULE} not found — create it in the console (ECR card). Present: $(jq -c '.repositories' /tmp/vend.json)"
+          fi
+
+      - name: Login to ECR (vended credentials)
+        env:
+          REGISTRY: ${{ steps.vend.outputs.registry }}
+        run: |
+          set -euo pipefail
+          aws ecr get-login-password --region "${{ inputs.region }}" \
+            | docker login --username AWS --password-stdin "$REGISTRY"
+
+      - name: Pick build strategy (Dockerfile vs buildpacks)
+        id: strategy
+        run: |
+          set -euo pipefail
+          DF="$DOCKERFILE_IN"
+          [ -z "$DF" ] && DF="${CONTEXT}/Dockerfile"
+          echo "dockerfile=$DF" >> "$GITHUB_OUTPUT"
+          if [ -f "$DF" ]; then
+            echo "mode=dockerfile" >> "$GITHUB_OUTPUT"
+          else
+            echo "mode=buildpacks" >> "$GITHUB_OUTPUT"
+            echo "::notice::${MODULE}: no Dockerfile at $DF — building with Cloud Native Buildpacks (${{ inputs.buildpacks_builder }})."
+          fi
+
+      # ---- Dockerfile path ----
+      - name: Set up Docker Buildx
+        if: steps.strategy.outputs.mode == 'dockerfile'
+        uses: docker/setup-buildx-action@v3
+
+      - name: Build and push (Docker)
+        if: steps.strategy.outputs.mode == 'dockerfile'
+        uses: docker/build-push-action@v6
+        with:
+          context: ${{ env.CONTEXT }}
+          file: ${{ steps.strategy.outputs.dockerfile }}
+          build-args: ${{ secrets.build_args }}
+          push: true
+          tags: |
+            ${{ steps.vend.outputs.registry }}/${{ env.PROJECT }}-${{ env.MODULE }}:${{ env.TAG }}
+            ${{ steps.vend.outputs.registry }}/${{ env.PROJECT }}-${{ env.MODULE }}:latest
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      # ---- Buildpacks path (no Dockerfile) ----
+      - name: Build and push (Buildpacks)
+        if: steps.strategy.outputs.mode == 'buildpacks'
+        env:
+          IMG: ${{ steps.vend.outputs.registry }}/${{ env.PROJECT }}-${{ env.MODULE }}
+          BUILDER: ${{ inputs.buildpacks_builder }}
+        run: |
+          set -euo pipefail
+          url=$(curl -sSL https://api.github.com/repos/buildpacks/pack/releases/latest \
+            | grep browser_download_url | grep 'linux.tgz' | grep -v sbom | cut -d '"' -f4 | head -1)
+          curl -sSL "$url" | sudo tar -C /usr/local/bin --no-same-owner -xzv pack
+          pack build "$IMG:$TAG" \
+            --tag "$IMG:latest" \
+            --path "$CONTEXT" \
+            --builder "$BUILDER" \
+            --publish
+
+      # 2. Request the deploy with a FRESH OIDC JWT — the build can take minutes
+      #    and GitHub OIDC tokens expire in ~minutes, so the vend-time one is
+      #    never reused.
+      - name: Request deployment
+        env:
+          DEPLOY_API: ${{ inputs.console_url }}/api/v1/projects/${{ needs.plan.outputs.project }}/deployments
+        run: |
+          set -uo pipefail
+          jwt=$(curl -sS -H "Authorization: bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" \
+            "${ACTIONS_ID_TOKEN_REQUEST_URL}&audience=robin-cloud" | jq -r '.value')
+          if [ -z "$jwt" ] || [ "$jwt" = "null" ]; then
+            echo "::error::could not obtain a GitHub OIDC token for the deploy request"
+            exit 1
+          fi
+          code=000
+          for attempt in 1 2; do
+            code=$(curl -sS -o /tmp/deploy.json -w '%{http_code}' -X POST "$DEPLOY_API" \
+              -H "X-GitHub-OIDC: $jwt" \
+              -H "Content-Type: application/json" \
+              -d "{\"component\":\"${MODULE}\",\"tag\":\"${TAG}\"}" || echo 000)
+            [ "$code" != "503" ] && break
+            echo "::notice::deployments 503 — retrying in 5s"; sleep 5
+          done
+          cat /tmp/deploy.json 2>/dev/null; echo
+          if [ "$code" = "404" ]; then
+            echo "::warning::${MODULE}: project not onboarded yet (run deploy-config in the console). Image is in ECR; skipping bump."
+          elif [ "$code" -ge 300 ] 2>/dev/null; then
+            echo "::error::${MODULE}: deploy request failed (HTTP $code)"
+            exit 1
+          fi
