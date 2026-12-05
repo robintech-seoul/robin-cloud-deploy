@@ -56,7 +56,7 @@ on:
         description: "Robin-Cloud console base URL (non-sensitive)."
         required: false
         type: string
-        default: https://console.robintech.cloud
+        default: https://robin-cloud.com
       region:
         description: "AWS region of the project's ECR (non-sensitive)."
         required: false
